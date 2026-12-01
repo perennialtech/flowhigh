@@ -7,13 +7,16 @@ import torch
 from torch import nn
 from torchaudio.transforms import Resample
 
-from .audio import (BigVGANVocoder, MelCodec, MelSpectrogram,
-                    SpectralLowbandMerge)
+from .audio import BigVGANVocoder, MelCodec, MelSpectrogram, SpectralLowbandMerge
 from .config import FlowHighConfig
 from .flow import FlowMatcher, FlowPath, ODESampler
 from .models import FlowHigh
-from .pretrained import (REPO_ID, PretrainedBundle, download_pretrained,
-                         load_model_weights)
+from .pretrained import (
+    REPO_ID,
+    PretrainedBundle,
+    download_pretrained,
+    load_model_weights,
+)
 
 
 class FlowHighSR(nn.Module):
@@ -32,6 +35,7 @@ class FlowHighSR(nn.Module):
                 n_fft=codec.n_fft,
                 hop_length=codec.hop_length,
                 win_length=codec.win_length,
+                sample_rate=codec.sampling_rate,
             )
             if postprocessor is None
             else postprocessor
@@ -66,6 +70,8 @@ class FlowHighSR(nn.Module):
         steps: int = 1,
         guidance_scale: float = 1.0,
         output_sample_rate: int | None = None,
+        cutoff_hz: float | None = None,
+        normalize: bool = False,
     ) -> torch.Tensor:
         if isinstance(audio, np.ndarray):
             audio = np.asarray(audio).squeeze()
@@ -87,7 +93,8 @@ class FlowHighSR(nn.Module):
             raise ValueError("audio must have shape [T] or [B, T]")
 
         audio = audio.to(self.device, dtype=torch.float32, non_blocking=True)
-        audio = audio / audio.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8)
+        input_peak = audio.abs().amax(dim=-1, keepdim=True)
+        audio = audio / input_peak.clamp_min(1e-8)
 
         model_sr = self.codec.sampling_rate
         source = self._resample(audio, sample_rate, model_sr)
@@ -100,7 +107,21 @@ class FlowHighSR(nn.Module):
         )
 
         generated = self.codec.decode(predicted_mel).squeeze(1)
-        generated = self.postprocessor(generated, source, length=source.size(-1))
+        merge_cutoff_hz = (
+            cutoff_hz
+            if cutoff_hz is not None
+            else (sample_rate / 2.0 if sample_rate < model_sr else None)
+        )
+        generated = self.postprocessor(
+            generated,
+            source,
+            length=source.size(-1),
+            cutoff_hz=merge_cutoff_hz,
+            normalize=normalize,
+        )
+
+        if not normalize:
+            generated = generated * input_peak
 
         if output_sample_rate is not None and output_sample_rate != model_sr:
             generated = self._resample(generated, model_sr, output_sample_rate)
